@@ -1,0 +1,43 @@
+{
+  "permissions": {
+    "defaultMode": "dontAsk",
+    "disableBypassPermissionsMode": "disable",
+    "allow": [
+      "Read",
+      "Glob",
+      "Grep",
+      "Task",
+      "Write(//Users/tuskotrush/.orca/bots/sidorovych/runs/**)",
+      "Edit(//Users/tuskotrush/.orca/bots/sidorovych/runs/**)",
+      "Bash(sidorovich:*)",
+      "Bash(git -C /Users/tuskotrush/.orca/bots/sidorovych/reviews/:*)",
+      "Bash(orca bot memory:*)",
+      "Bash(orca bot reply:*)"
+    ],
+    "deny": [
+      "Read(~/.config/sidorovich/**)",
+      "Read(~/.config/sidorovich-canary/**)",
+      "Read(~/.ssh/**)",
+      "Read(~/.claude/.credentials.json)",
+      "Bash(curl:*)",
+      "Bash(wget:*)",
+      "Bash(glab:*)",
+      "WebFetch",
+      "WebSearch"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 /Users/tuskotrush/.orca/bots/sidorovych/.claude/hooks/guard.py || { echo 'Sidorovich guard failed; denying' >&2; exit 2; }",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

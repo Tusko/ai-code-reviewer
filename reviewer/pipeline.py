@@ -252,6 +252,22 @@ def draft_file(
             return FileOutcome(path, "error", "truncated at output token limit")
         return FileOutcome(path, "clean", l2_detail)
 
+    return assemble_draft(file_diff, findings, voice, truncated, l2_detail)
+
+
+def assemble_draft(
+    file_diff: FileDiff,
+    findings: "Sequence[tuple[int | None, str, bool]]",
+    voice: "VoiceState | None" = None,
+    truncated: bool = False,
+    l2_detail: str = "",
+) -> Draft:
+    """Caps, anchors and groups one file's findings into comments.
+
+    Each finding is (line, text, dry); a dry one is never sent to the voice,
+    either because it was cut off or because it arrives already voiced.
+    """
+    findings = list(findings)
     # Every BLOCKER, then the capped rest. The model's order holds within a tier.
     blockers = [f for f in findings if "[BLOCKER]" in f[1]]
     rest = [f for f in findings if "[BLOCKER]" not in f[1]]
@@ -696,88 +712,281 @@ def mute_merge_request(project_id: int, mr_iid: int) -> None:
         logging.error("Could not mute MR !%s: %s", mr_iid, exc)
 
 
+@dataclass
+class Prepared:
+    """What review_merge_request knows when it reaches the draft pool.
+
+    `kind` is "review" (kept has work), "release" (roast instead), or "stop"
+    (nothing to draft; `reason` says why, and with act=True anything worth
+    saying has already been said).
+    """
+    kind: str
+    reason: str = ""
+    project: object = None
+    mr: object = None
+    store: object = None
+    file_diffs: tuple = ()
+    head_sha: str = ""
+    kept: tuple = ()
+    skipped: tuple = ()
+
+
+def prepare_review(
+    project_id: int, mr_iid: int, force: bool = False, act: bool = True,
+) -> Prepared:
+    """Everything before drafting: ledger, mute, routing, hygiene, size, dedupe.
+
+    act=False posts and saves nothing. It exists so a later step can re-check
+    the same gates against fresh state without repeating their side effects.
+    Exceptions from GitLab propagate.
+    """
+    project, mr = gitlab_client.fetch_mr(project_id, mr_iid)
+
+    try:
+        store = LedgerStore.load(mr)
+    except LedgerUnavailable as exc:
+        # An unreadable ledger must never be treated as an empty one: that
+        # re-reviews the whole MR, which is the flood this prevents.
+        logging.error("MR !%s: review state unreadable (%s); skipping", mr_iid, exc)
+        return Prepared("stop", "ledger unreadable", project, mr)
+
+    if store.ledger.muted and not force:
+        logging.info("MR !%s is muted; skipping", mr_iid)
+        return Prepared("stop", "muted", project, mr, store)
+    if force:
+        store.ledger = store.ledger.unmute_and_reset()
+
+    if should_skip_branch(getattr(mr, "source_branch", "")):
+        return Prepared("release", "release or hotfix branch", project, mr, store)
+
+    if act:
+        nag_hygiene(mr_iid, mr, store)
+
+    file_diffs = gitlab_client.fetch_file_diffs(mr)
+    head_sha = (getattr(mr, "diff_refs", None) or {}).get("head_sha", "")
+    reviewable, skipped = partition_reviewable(file_diffs)
+
+    def stop(reason: str) -> Prepared:
+        return Prepared("stop", reason, project, mr, store, tuple(file_diffs), head_sha)
+
+    if len(reviewable) > config.MAX_MR_FILES:
+        if not act:
+            return stop("oversized")
+        if not store.ledger.oversized:
+            store.ledger = store.ledger.mark_oversized()
+            if not _charge(store, mr_iid, head=head_sha):
+                return stop("oversized")
+            gitlab_client.post_note(mr, render_oversized(len(reviewable)))
+            logging.info(
+                "MR !%s: %s reviewable files over MAX_MR_FILES=%s; posted one note",
+                mr_iid, len(reviewable), config.MAX_MR_FILES,
+            )
+            return stop("oversized")
+        if force and _charge(store, mr_iid, head=head_sha):
+            # A human typed /review and deserves an answer, even a refusal.
+            gitlab_client.post_note(mr, render_nothing_to_do(
+                f"{len(reviewable)} файлів — це більше за MAX_MR_FILES="
+                f"{config.MAX_MR_FILES}. Поділи MR."))
+            return stop("oversized")
+        store.ledger = store.ledger.at_head(head_sha)
+        _save_quietly(store, mr_iid)
+        return stop("oversized")
+
+    # Against every file in the diff, not just the reviewable ones: a file
+    # that turned non-reviewable this push must not lose its record.
+    store.ledger = store.ledger.keep_only({
+        hunk_key(fd.new_path, h) for fd in file_diffs for h in fd.hunks
+    })
+
+    fresh = drop_known_hunks(reviewable, store.ledger)
+    if not fresh:
+        # Every hunk has been reviewed already. Say nothing at all: this is
+        # what makes a container restart or a no-op push cost zero comments.
+        logging.info("MR !%s: no unreviewed hunks; staying silent", mr_iid)
+        if not act:
+            return stop("nothing to review")
+        if force and _charge(store, mr_iid, head=head_sha):
+            # render_budget_exhausted() tells the human to type /review.
+            # Answering that with nothing at all reads as a dead bot.
+            gitlab_client.post_note(mr, render_nothing_to_do(
+                "Цей MR переріс мою памʼять, я вже нічого тут не бачу. "
+                "Поділи його."
+                if store.ledger.saturated
+                else "Усе в цьому MR я вже дивився. Запуш щось нове."))
+            return stop("nothing to review")
+        store.ledger = store.ledger.at_head(head_sha)
+        _save_quietly(store, mr_iid)
+        return stop("nothing to review")
+
+    kept, outcomes = select_files(fresh, skipped)
+    return Prepared(
+        "review", "", project, mr, store, tuple(file_diffs), head_sha,
+        tuple(kept), tuple(outcomes),
+    )
+
+
+def post_files(
+    prep: Prepared,
+    mr_iid: int,
+    produce: "Callable[[int, FileDiff, Callable[[], bool]], FileOutcome]",
+    gate: "Callable[[int, FileDiff], str | None] | None" = None,
+    discard: "Callable[[int], None] | None" = None,
+    force: bool = False,
+) -> list[FileOutcome]:
+    """Charges, posts and records each kept file in order, then closes the run.
+
+    `produce(i, file_diff, charge)` posts one file and returns its outcome;
+    `charge` buys every comment past the first. `gate` may skip a file before
+    it is charged; `discard` is told about every file that will not be
+    produced, so a draft running ahead can be cancelled.
+    """
+    store, mr, head_sha = prep.store, prep.mr, prep.head_sha
+    outcomes = list(prep.skipped)
+
+    def skip(i: int, file_diff: FileDiff, reason: str) -> None:
+        outcomes.append(FileOutcome(file_diff.new_path, "skipped", reason))
+        if discard is not None:
+            discard(i)
+
+    for i, file_diff in enumerate(prep.kept):
+        reason = gate(i, file_diff) if gate is not None else None
+        if reason:
+            skip(i, file_diff, reason)
+            continue
+        if store.ledger.remaining() <= 1:
+            # The last slot is reserved for the closing note, so the run can
+            # always tell the reader why it stopped.
+            skip(i, file_diff, "MR comment budget reached")
+            continue
+
+        # Charged before produce posts anything, and refunded below if it
+        # turns out nothing was posted. Saved per file, not once at the end: a
+        # crash mid-run would otherwise leave comments posted but unrecorded,
+        # and the next push would post every one of them again.
+        if not _charge(store, mr_iid):
+            skip(i, file_diff, "review state could not be saved")
+            break
+
+        try:
+            outcome = produce(
+                i, file_diff,
+                # The last slot stays reserved for the closing note.
+                lambda: store.ledger.remaining() > 1 and _charge(store, mr_iid),
+            )
+        except Exception as exc:
+            logging.error("Review failed for %s: %s", file_diff.new_path, exc)
+            outcomes.append(FileOutcome(file_diff.new_path, "error", str(exc)[:120]))
+            # Safe only because review_file swallows its own post failures:
+            # nothing can have been posted by the time we get here, so the
+            # slot really is unspent.
+            store.ledger = store.ledger.refund()
+            # Persisted here, not left to the end of the loop body: the
+            # bare continue skipped the save, so the last file's charge
+            # stayed on the ledger and thirty outage pushes muted the MR.
+            _save_quietly(store, mr_iid)
+            continue
+
+        outcomes.append(outcome)
+        keys = [hunk_key(file_diff.new_path, h) for h in file_diff.hunks]
+        gave_up = False
+        if not outcome.settled:
+            # One retry, then record it anyway. Retrying for ever looks
+            # generous until you notice /review resets the budget: each
+            # command replayed the whole merge request, so twenty-one of
+            # them posted six hundred comments.
+            if store.ledger.already_retried(keys):
+                gave_up = True
+                logging.error(
+                    "MR !%s: %s failed to post twice; recording it rather "
+                    "than replaying the MR on every /review",
+                    mr_iid, file_diff.new_path,
+                )
+            else:
+                store.ledger = store.ledger.mark_retried(keys)
+        # Deliberately a local, not a rewrite of the outcome: the closing
+        # note reads `settled` to tell the human which comments never
+        # arrived, and marking them delivered for the ledger's benefit made
+        # the note claim they had.
+        if outcome.status in ("reviewed", "clean") and (outcome.settled or gave_up):
+            # Only settled files are recorded. An errored or rate-limited
+            # file must be retried on the next push, so its hunks stay out.
+            store.ledger = store.ledger.record(keys)
+        if outcome.status != "reviewed":
+            store.ledger = store.ledger.refund()
+        _save_quietly(store, mr_iid)
+
+    close_run(prep, mr_iid, outcomes, force=force)
+    return outcomes
+
+
+def close_run(prep: Prepared, mr_iid: int, outcomes: Sequence[FileOutcome],
+              force: bool = False) -> None:
+    """Saturation, budget, outage and summary notes after the files."""
+    store, mr, head_sha = prep.store, prep.mr, prep.head_sha
+    if store.ledger.saturated:
+        # Reached at most once per transition without needing a guard: a
+        # ledger that was already saturated returns above, at `not fresh`,
+        # because drop_known_hunks reports nothing new for it.
+        if _charge(store, mr_iid, head=head_sha):
+            gitlab_client.post_note(mr, render_saturated(
+                sum(len(fd.hunks) for fd in prep.file_diffs),
+            ))
+        logging.error(
+            "MR !%s saturated the ledger at LEDGER_MAX_HUNKS=%s",
+            mr_iid, config.LEDGER_MAX_HUNKS,
+        )
+
+    settled = any(o.status in ("reviewed", "clean") for o in outcomes)
+    if settled and store.ledger.outage_reported:
+        # The backend answered again, so the next outage is worth a report.
+        store.ledger = store.ledger.clear_outage()
+    if store.ledger.remaining() <= 1:
+        store.ledger = store.ledger.mute()
+        if _charge(store, mr_iid, head=head_sha):
+            gitlab_client.post_note(mr, render_budget_exhausted(outcomes))
+        logging.warning(
+            "MR !%s hit MR_COMMENT_BUDGET=%s; muted until /review",
+            mr_iid, config.MR_COMMENT_BUDGET,
+        )
+    elif not settled:
+        # A run that got nothing out of the model must cost nothing. Keying
+        # this on the head SHA was wrong: developers push, so a day-long
+        # outage spent one slot per push and muted the MR, and a muted MR
+        # reviews nothing once the backend comes back. Report it free, once
+        # per outage, and record nothing so the next push retries the lot.
+        if force or not store.ledger.outage_reported:
+            store.ledger = store.ledger.report_outage()
+            # Persisted first even though the note is free: if the flag
+            # cannot be stored, the note would repeat on every push.
+            if _save_quietly(store, mr_iid):
+                gitlab_client.post_note(mr, render_summary(outcomes))
+        else:
+            logging.error(
+                "MR !%s: still nothing reviewable; already reported", mr_iid,
+            )
+            _save_quietly(store, mr_iid)
+    elif _charge(store, mr_iid, head=head_sha):
+        gitlab_client.post_note(mr, render_summary(outcomes))
+
+
 def review_merge_request(project_id: int, mr_iid: int, force: bool = False) -> None:
     started = time.monotonic()
     try:
-        project, mr = gitlab_client.fetch_mr(project_id, mr_iid)
-
-        try:
-            store = LedgerStore.load(mr)
-        except LedgerUnavailable as exc:
-            # An unreadable ledger must never be treated as an empty one: that
-            # re-reviews the whole MR, which is the flood this prevents.
-            logging.error("MR !%s: review state unreadable (%s); skipping", mr_iid, exc)
+        prep = prepare_review(project_id, mr_iid, force)
+        if prep.kind == "release":
+            summarize_release_mr(project_id, mr_iid, prep.mr, force, prep.store)
+            return
+        if prep.kind != "review":
             return
 
-        if store.ledger.muted and not force:
-            logging.info("MR !%s is muted; skipping", mr_iid)
-            return
-        if force:
-            store.ledger = store.ledger.unmute_and_reset()
-
-        if should_skip_branch(getattr(mr, "source_branch", "")):
-            summarize_release_mr(project_id, mr_iid, mr, force, store)
-            return
-
-        nag_hygiene(mr_iid, mr, store)
-
-        file_diffs = gitlab_client.fetch_file_diffs(mr)
-        head_sha = (getattr(mr, "diff_refs", None) or {}).get("head_sha", "")
-        reviewable, skipped = partition_reviewable(file_diffs)
-
-        if len(reviewable) > config.MAX_MR_FILES:
-            if not store.ledger.oversized:
-                store.ledger = store.ledger.mark_oversized()
-                if not _charge(store, mr_iid, head=head_sha):
-                    return
-                gitlab_client.post_note(mr, render_oversized(len(reviewable)))
-                logging.info(
-                    "MR !%s: %s reviewable files over MAX_MR_FILES=%s; posted one note",
-                    mr_iid, len(reviewable), config.MAX_MR_FILES,
-                )
-                return
-            if force and _charge(store, mr_iid, head=head_sha):
-                # A human typed /review and deserves an answer, even a refusal.
-                gitlab_client.post_note(mr, render_nothing_to_do(
-                    f"{len(reviewable)} файлів — це більше за MAX_MR_FILES="
-                    f"{config.MAX_MR_FILES}. Поділи MR."))
-                return
-            store.ledger = store.ledger.at_head(head_sha)
-            _save_quietly(store, mr_iid)
-            return
-
-        # Against every file in the diff, not just the reviewable ones: a file
-        # that turned non-reviewable this push must not lose its record.
-        store.ledger = store.ledger.keep_only({
-            hunk_key(fd.new_path, h) for fd in file_diffs for h in fd.hunks
-        })
-
-        fresh = drop_known_hunks(reviewable, store.ledger)
-        if not fresh:
-            # Every hunk has been reviewed already. Say nothing at all: this is
-            # what makes a container restart or a no-op push cost zero comments.
-            logging.info("MR !%s: no unreviewed hunks; staying silent", mr_iid)
-            if force and _charge(store, mr_iid, head=head_sha):
-                # render_budget_exhausted() tells the human to type /review.
-                # Answering that with nothing at all reads as a dead bot.
-                gitlab_client.post_note(mr, render_nothing_to_do(
-                    "Цей MR переріс мою памʼять, я вже нічого тут не бачу. "
-                    "Поділи його."
-                    if store.ledger.saturated
-                    else "Усе в цьому MR я вже дивився. Запуш щось нове."))
-                return
-            store.ledger = store.ledger.at_head(head_sha)
-            _save_quietly(store, mr_iid)
-            return
-
-        kept, outcomes = select_files(fresh, skipped)
+        project, mr, store, kept = prep.project, prep.mr, prep.store, prep.kept
         voice = VoiceState()
         review_state = ReviewState()
 
         def draft_job(file_diff: FileDiff) -> "Draft | FileOutcome":
-            # The same gates the loop below applies, checked again when the
-            # worker picks the file up, so a run that has already stopped does
-            # not keep paying for reviews nobody will post.
+            # The same gates the loop applies, checked again when the worker
+            # picks the file up, so a run that has already stopped does not
+            # keep paying for reviews nobody will post.
             if time.monotonic() - started > config.MR_TIMEOUT_S:
                 return FileOutcome(file_diff.new_path, "skipped",
                                    f"MR deadline of {config.MR_TIMEOUT_S}s reached")
@@ -804,141 +1013,32 @@ def review_merge_request(project_id: int, mr_iid: int, force: bool = False) -> N
         pool = ThreadPoolExecutor(max_workers=config.REVIEW_CONCURRENCY)
         drafts: dict[int, Future] = {}
 
-        def draft_ahead(i: int) -> None:
+        def gate(i: int, file_diff: FileDiff) -> "str | None":
             for j in range(i, min(i + config.REVIEW_CONCURRENCY, len(kept))):
                 if j not in drafts:
                     drafts[j] = pool.submit(draft_job, kept[j])
+            if time.monotonic() - started > config.MR_TIMEOUT_S:
+                return f"MR deadline of {config.MR_TIMEOUT_S}s reached"
+            if not review_state.open:
+                return "review backend rate limited"
+            return None
+
+        def discard(i: int) -> None:
+            future = drafts.pop(i, None)
+            if future is not None:
+                future.cancel()
+
+        def produce(i: int, file_diff: FileDiff, charge) -> FileOutcome:
+            return review_file(
+                mr, file_diff, "", voice, review_state, draft=drafts.pop(i),
+                charge=charge,
+            )
 
         try:
-            for i, file_diff in enumerate(kept):
-                draft_ahead(i)
-                if time.monotonic() - started > config.MR_TIMEOUT_S:
-                    outcomes.append(FileOutcome(
-                        file_diff.new_path, "skipped",
-                        f"MR deadline of {config.MR_TIMEOUT_S}s reached",
-                    ))
-                    drafts.pop(i).cancel()
-                    continue
-                if not review_state.open:
-                    outcomes.append(FileOutcome(
-                        file_diff.new_path, "skipped", "review backend rate limited",
-                    ))
-                    drafts.pop(i).cancel()
-                    continue
-                if store.ledger.remaining() <= 1:
-                    # The last slot is reserved for the closing note, so the run can
-                    # always tell the reader why it stopped.
-                    outcomes.append(FileOutcome(
-                        file_diff.new_path, "skipped", "MR comment budget reached",
-                    ))
-                    drafts.pop(i).cancel()
-                    continue
-
-                # Charged before review_file posts anything, and refunded below if
-                # it turns out nothing was posted. Saved per file, not once at the
-                # end: a crash mid-run would otherwise leave comments posted but
-                # unrecorded, and the next push would post every one of them again.
-                if not _charge(store, mr_iid):
-                    outcomes.append(FileOutcome(
-                        file_diff.new_path, "skipped", "review state could not be saved",
-                    ))
-                    break
-
-                try:
-                    outcome = review_file(
-                        mr, file_diff, "", voice, review_state, draft=drafts.pop(i),
-                        # The last slot stays reserved for the closing note.
-                        charge=lambda: store.ledger.remaining() > 1 and _charge(store, mr_iid),
-                    )
-                except Exception as exc:
-                    logging.error("Review failed for %s: %s", file_diff.new_path, exc)
-                    outcomes.append(FileOutcome(file_diff.new_path, "error", str(exc)[:120]))
-                    # Safe only because review_file swallows its own post failures:
-                    # nothing can have been posted by the time we get here, so the
-                    # slot really is unspent.
-                    store.ledger = store.ledger.refund()
-                    # Persisted here, not left to the end of the loop body: the
-                    # bare continue skipped the save, so the last file's charge
-                    # stayed on the ledger and thirty outage pushes muted the MR.
-                    _save_quietly(store, mr_iid)
-                    continue
-
-                outcomes.append(outcome)
-                keys = [hunk_key(file_diff.new_path, h) for h in file_diff.hunks]
-                gave_up = False
-                if not outcome.settled:
-                    # One retry, then record it anyway. Retrying for ever looks
-                    # generous until you notice /review resets the budget: each
-                    # command replayed the whole merge request, so twenty-one of
-                    # them posted six hundred comments.
-                    if store.ledger.already_retried(keys):
-                        gave_up = True
-                        logging.error(
-                            "MR !%s: %s failed to post twice; recording it rather "
-                            "than replaying the MR on every /review",
-                            mr_iid, file_diff.new_path,
-                        )
-                    else:
-                        store.ledger = store.ledger.mark_retried(keys)
-                # Deliberately a local, not a rewrite of the outcome: the closing
-                # note reads `settled` to tell the human which comments never
-                # arrived, and marking them delivered for the ledger's benefit made
-                # the note claim they had.
-                if outcome.status in ("reviewed", "clean") and (outcome.settled or gave_up):
-                    # Only settled files are recorded. An errored or rate-limited
-                    # file must be retried on the next push, so its hunks stay out.
-                    store.ledger = store.ledger.record(keys)
-                if outcome.status != "reviewed":
-                    store.ledger = store.ledger.refund()
-                _save_quietly(store, mr_iid)
-
+            post_files(prep, mr_iid, produce, gate=gate, discard=discard,
+                       force=force)
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
-
-        if store.ledger.saturated:
-            # Reached at most once per transition without needing a guard: a
-            # ledger that was already saturated returns above, at `not fresh`,
-            # because drop_known_hunks reports nothing new for it.
-            if _charge(store, mr_iid, head=head_sha):
-                gitlab_client.post_note(mr, render_saturated(
-                    sum(len(fd.hunks) for fd in file_diffs),
-                ))
-            logging.error(
-                "MR !%s saturated the ledger at LEDGER_MAX_HUNKS=%s",
-                mr_iid, config.LEDGER_MAX_HUNKS,
-            )
-
-        settled = any(o.status in ("reviewed", "clean") for o in outcomes)
-        if settled and store.ledger.outage_reported:
-            # The backend answered again, so the next outage is worth a report.
-            store.ledger = store.ledger.clear_outage()
-        if store.ledger.remaining() <= 1:
-            store.ledger = store.ledger.mute()
-            if _charge(store, mr_iid, head=head_sha):
-                gitlab_client.post_note(mr, render_budget_exhausted(outcomes))
-            logging.warning(
-                "MR !%s hit MR_COMMENT_BUDGET=%s; muted until /review",
-                mr_iid, config.MR_COMMENT_BUDGET,
-            )
-        elif not settled:
-            # A run that got nothing out of the model must cost nothing. Keying
-            # this on the head SHA was wrong: developers push, so a day-long
-            # outage spent one slot per push and muted the MR, and a muted MR
-            # reviews nothing once the backend comes back. Report it free, once
-            # per outage, and record nothing so the next push retries the lot.
-            if force or not store.ledger.outage_reported:
-                store.ledger = store.ledger.report_outage()
-                # Persisted first even though the note is free: if the flag
-                # cannot be stored, the note would repeat on every push.
-                if _save_quietly(store, mr_iid):
-                    gitlab_client.post_note(mr, render_summary(outcomes))
-            else:
-                logging.error(
-                    "MR !%s: still nothing reviewable; already reported", mr_iid,
-                )
-                _save_quietly(store, mr_iid)
-        elif _charge(store, mr_iid, head=head_sha):
-            gitlab_client.post_note(mr, render_summary(outcomes))
         logging.info("MR !%s reviewed in %.1fs", mr_iid, time.monotonic() - started)
 
     except Exception as exc:

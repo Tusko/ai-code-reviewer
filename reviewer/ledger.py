@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import re
 from dataclasses import dataclass, replace
 from typing import Iterable
@@ -302,6 +303,8 @@ class LedgerStore:
 
     @classmethod
     def load(cls, mr) -> "LedgerStore":
+        if config.DRY_RUN:
+            return LocalLedgerStore.load(mr)
         try:
             note = gitlab_client.find_note_with(mr, MARKER_PREFIX)
         except LedgerUnavailable:
@@ -323,3 +326,44 @@ class LedgerStore:
             self._note = gitlab_client.create_note(self.mr, body)
         else:
             gitlab_client.update_note(self._note, body)
+
+
+class LocalLedgerStore:
+    """A dry run's ledger: the same marker, kept in a local file.
+
+    Reading the shared note would make a dry bot running beside the live one
+    useless: the live bot records every hunk first, and the dry bot would
+    never see anything fresh to compare against.
+    """
+
+    def __init__(self, mr, path: str, value: Ledger) -> None:
+        self.mr = mr
+        self.path = path
+        self.ledger = value
+
+    @staticmethod
+    def path_for(mr) -> str:
+        project = getattr(mr, "project_id", None)
+        iid = getattr(mr, "iid", None)
+        if project is None or iid is None:
+            raise LedgerUnavailable("merge request has no project_id/iid")
+        return os.path.join(config.STATE_DIR, "dry-ledger", f"{project}-{iid}.marker")
+
+    @classmethod
+    def load(cls, mr) -> "LocalLedgerStore":
+        path = cls.path_for(mr)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                body = fh.read()
+        except FileNotFoundError:
+            return cls(mr, path, Ledger())
+        except OSError as exc:
+            raise LedgerUnavailable(f"could not read {path}: {exc}") from exc
+        return cls(mr, path, parse_marker(body))
+
+    def save(self) -> None:
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(to_marker(self.ledger))
+        os.replace(tmp, self.path)
