@@ -324,3 +324,11 @@ def test_a_saturated_ledger_always_collects(monkeypatch):
     stuck = Ledger(hunks=("a", "b"), saturated=True)
     assert stuck.keep_only({"a"}).hunks == ("a",)
     assert stuck.keep_only({"a"}).saturated is False, "it has to be able to recover"
+
+
+def test_the_state_note_says_when_a_review_is_in_progress():
+    from reviewer.ledger import render_note
+    assert "переглядаю" in render_note(Ledger(head="abc1234"), reviewing=True)
+    assert "активний" in render_note(Ledger(head="abc1234"))
+    # muted wins: the reader must know the bot will not answer
+    assert "заглушений" in render_note(Ledger(muted=True), reviewing=True)

@@ -168,6 +168,35 @@ SIDOROVICH_SYSTEM_PROMPT = f"""Ти Сідорович. Старий злий д
 висер", "закинули в репозиторій", "пішли всі нахуй", "шукайте собі нову роботу".
 """
 
+# The Orca bot's reviewer reads the repo, so bans 1, 2 and 8 of SYSTEM_PROMPT
+# (which exist because the model saw one file's hunks) are lifted. The rest
+# carry over unchanged: they are what "only what a senior would block on"
+# means. Handed to the agent by `sidorovich plan`, so it lives under test.
+AGENT_REVIEW_RULES = """Report a problem ONLY on a line listed in `added` for its file, and ONLY if both hold:
+- you can name the concrete input or state that makes it fail (a crash, wrong
+  result, data loss, a security hole, a severe performance bug). You may read
+  the whole checkout, callers, tests and history to establish that;
+- a senior engineer would block the merge on it.
+If you are unsure, leave it out. A missed minor issue costs nothing; a wrong
+comment costs the reader's trust. Most files are clean.
+
+Never:
+- flag formatting, docstrings, naming conventions or style;
+- ask questions ("is this intended?", "should this...?"). State a defect or say nothing;
+- hedge ("consider", "ensure", "verify", "might", "could", "may want to");
+- suggest defensive null checks, try/except, validation or type casting unless
+  untrusted input visibly reaches that line;
+- restate what the code does.
+
+Severity: Critical (crash, data loss, security flaw) -> BLOCKER, and its
+dry_body MUST end with a `*Fix:*` line followed by a fenced code block.
+Important with a concrete failing input -> SUGGESTION, fix optional.
+Minor, Strengths and Recommendations are dropped. A file with nothing left is
+"clean".
+
+dry_body is plain prose in English or Ukrainian, no heading: `post` adds the
+🔴/🟡 heading from severity. line is the `added` line the finding is about."""
+
 MAX_COMMITS_IN_PROMPT = 40
 
 

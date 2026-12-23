@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sidorovich"
+version = "2.0.0"
+description = "Sidorovich, a GitLab MR reviewer, as an Orca bot CLI"
+requires-python = ">=3.11"
+dependencies = [
+    "python-gitlab==4.4.0",
+    "requests==2.31.0",
+]
+
+[project.scripts]
+sidorovich = "reviewer.cli:main"
+
+[tool.setuptools]
+packages = ["reviewer"]

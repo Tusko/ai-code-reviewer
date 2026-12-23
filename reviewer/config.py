@@ -176,6 +176,20 @@ MR_COMMENT_BUDGET = env_int("MR_COMMENT_BUDGET", 30)
 LEDGER_MAX_HUNKS = env_int("LEDGER_MAX_HUNKS", 2000)
 # Global kill switch. False makes the webhook a no-op without touching GitLab.
 SIDOROVICH_ENABLED = env_bool("SIDOROVICH_ENABLED", True)
+# Orca bot only. True records every GitLab write instead of making it, and
+# keeps the ledger in a local file instead of the shared state note, so a dry
+# bot runs incrementally without racing the live one for that note.
+DRY_RUN = env_bool("SIDOROVICH_DRY_RUN", False)
+# Orca bot only. GitLab project ids that run live even while DRY_RUN is on:
+# the per-project cutover. Comma-separated, e.g. "73446,94".
+LIVE_PROJECTS = frozenset(
+    int(x) for x in os.environ.get("SIDOROVICH_LIVE_PROJECTS", "").replace(" ", "").split(",")
+    if x.isdigit()
+)
+# Orca bot only. Where locks, the dry-run ledger and git mirrors live.
+STATE_DIR = os.path.expanduser(
+    os.environ.get("SIDOROVICH_STATE_DIR", "~/.orca/bots/sidorovych"),
+)
 QUEUE_MAXSIZE = env_int("QUEUE_MAXSIZE", 32)
 DEDUPE_CACHE_SIZE = env_int("DEDUPE_CACHE_SIZE", 256)
 

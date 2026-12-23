@@ -9,6 +9,25 @@ from reviewer.diff_parser import FileDiff, Hunk, file_diff_from_change
 
 _client = None
 _bot_username = None
+# What a dry run would have written, in order. Read by the CLI.
+DRY_POSTS: list[dict] = []
+
+
+class _DryNote:
+    """Stands in for a note a dry run created."""
+
+    def __init__(self, body: str) -> None:
+        self.id = -(len(DRY_POSTS) + 1)
+        self.body = body
+
+    def save(self) -> None:
+        pass
+
+
+def _dry(kind: str, **fields) -> None:
+    DRY_POSTS.append({"kind": kind, **fields})
+    logging.info("DRY RUN: would %s %s", kind,
+                 {k: v for k, v in fields.items() if k != "body"})
 
 
 def get_client():
@@ -120,6 +139,9 @@ def post_inline(mr, path: str, new_line: int, body: str) -> bool:
         "new_line": new_line,
     }
 
+    if config.DRY_RUN:
+        _dry("inline", path=path, line=new_line, body=body)
+        return True
     try:
         mr.discussions.create({"body": body, "position": position})
         return True
@@ -129,6 +151,9 @@ def post_inline(mr, path: str, new_line: int, body: str) -> bool:
 
 
 def post_note(mr, body: str) -> None:
+    if config.DRY_RUN:
+        _dry("note", body=body)
+        return
     mr.notes.create({"body": body})
 
 
@@ -172,10 +197,17 @@ def find_note_with(mr, marker: str):
 
 
 def create_note(mr, body: str):
+    if config.DRY_RUN:
+        _dry("state note", body=body)
+        return _DryNote(body)
     return mr.notes.create({"body": body})
 
 
 def update_note(note, body: str) -> None:
+    if config.DRY_RUN:
+        _dry("state note", body=body)
+        note.body = body
+        return
     note.body = body
     note.save()
 
