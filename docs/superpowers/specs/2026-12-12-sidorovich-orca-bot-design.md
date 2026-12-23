@@ -308,12 +308,27 @@ Orca starts every bot chat with `--dangerously-skip-permissions
   to subagent tool calls. It allows:
   - `Read`, `Glob` and `Grep` inside the bot folder, plus Orca's
     `agent-session-attachments/`, `chat-scratch/` and this bot's
-    `bot-linked-skills/` folder;
+    `bot-linked-skills/` folder, and the tool outputs Claude Code saves for
+    this bot's own sessions under `~/.claude/projects/`;
   - `Write` and `Edit` only under `<bot>/runs/`;
-  - `Bash` only for `sidorovich <known subcommand>`,
-    `git -C <bot>/reviews/<checkout> <read-only subcommand>` (no `-c`,
-    `--output` or `--ext-diff`), `orca bot memory` and `orca bot reply`.
-    Any shell operator (`; & | < > ` and `$(`) is refused;
+  - `Bash` only for these commands:
+    - `sidorovich <known subcommand>`, `orca bot memory` and
+      `orca bot reply`. An argument that names an existing file outside the
+      readable trees is refused, because these commands send text out;
+    - `git -C <bot>/reviews/<checkout> <read-only subcommand>`, on the
+      checkout's root only, since a subfolder could pose as a repo with its
+      own config. Flags that write a file, run a program or read outside the
+      checkout are refused (`-c`, `-O`, `--output`, `--ext-diff`,
+      `--no-index`, `--contents` and similar), and `git diff` can't name an
+      existing file outside `<bot>/reviews/` and `<bot>/runs/`;
+    - `grep`, `cat`, `head`, `tail`, `ls` and `wc` with allowlisted flags,
+      on absolute paths inside `<bot>/reviews/` or `<bot>/runs/`.
+
+    In every command, shell operators (`; & | < >` and parentheses) and
+    globs and braces must be quoted (`--include='*.py'`), `$` and backticks
+    are allowed only inside single quotes (escaping them isn't enough), a
+    word can't start with an unquoted `~` or `=`, and newlines are always
+    refused;
   - `Task`, `Agent`, `SubagentHandback`, `TodoWrite`, `Skill` and
     `ToolSearch`.
   Everything else is denied, including `SendMessage`, because that tool can

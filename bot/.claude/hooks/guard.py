@@ -48,13 +48,23 @@ GIT_SUBCOMMANDS = {"diff", "show", "log", "blame", "status", "rev-parse", "ls-fi
 # live; inside single quotes nothing is. Parentheses too: the Bash tool runs
 # zsh here, where a glob qualifier like *(e:'cmd':) executes code.
 UNQUOTED_META = set(";&|<>`()")
-GIT_BAD_FLAGS = re.compile(r"^(-c|--output(=|$)|--exec-path|--upload-pack|--ext-diff|--textconv)")
+# The shell rewrites these into other arguments after the checks below run.
+EXPAND_CHARS = set("*?[]{}")
+# Flags that write a file, run a program or read outside the checkout. Prefixes,
+# because git accepts abbreviated long options.
+GIT_BAD_FLAGS = re.compile(
+    r"^(-c|-O|--op|--out|--exec|--upload|--ext-|--textc|--no-ind|--con(?!text)|"
+    r"--ignore-revs|--exclude-f|--pathspec-from)")
+# Short flags that do the same, also inside a cluster such as `-nOsh`.
+GIT_BAD_SHORT = {"grep": "Of", "blame": "S", "ls-files": "X"}
+# Short flags whose value is the rest of the cluster.
+GIT_VALUE_SHORT = {"grep": "eABCm", "blame": "CLM", "ls-files": "x"}
 
 # Read-only file commands, only on absolute paths inside a checkout. Flags are
 # allowlisted, not denylisted: `grep` here is ugrep, where -R and -S follow
 # symlinks out of the checkout and --filter/--pager run other programs.
-# Globs and `$` are refused outright (zsh would expand them after this check,
-# e.g. onto a symlink the MR planted), so patterns must be quoted.
+# Globs are refused outright (zsh would expand them after this check, e.g. onto
+# a symlink the MR planted), so patterns must be quoted.
 FILE_COMMANDS = {"grep", "cat", "head", "tail", "ls", "wc"}
 GLOB_CHARS = set("*?[]{}~^#!")
 FLAGS_BARE = {  # short flags that take no value, combinable as -rn
@@ -154,11 +164,80 @@ def unquoted_chars(cmd: str) -> set:
     return out
 
 
+def has_expansion(cmd: str) -> bool:
+    """True for a `$` or backtick outside single quotes, or a bare leading ~ or =.
+
+    This covers `$var` and `$'...'`; the latter would smuggle a banned flag past
+    the checks, which only see `$--output=`. Escaped ones count too: in double
+    quotes shlex keeps the backslash of `\\$` and the shell drops it, so the
+    checks would see another path. zsh expands `~+` to $PWD and `=ls` to a path.
+    """
+    quote, i = "", 0
+    while i < len(cmd):
+        c = cmd[i]
+        if quote == "'":
+            if c == "'":
+                quote = ""
+        elif c == "\\" and cmd[i + 1:i + 2] not in ("$", "`"):
+            i += 1
+        elif c in "$`":
+            return True
+        elif not quote and c in "~=" and cmd[:i].rstrip("'\"")[-1:] in ("", " ", "\t"):
+            return True  # a word start, also after empty quotes: ""~+
+        elif quote:
+            if c == quote:
+                quote = ""
+        elif c in "'\"":
+            quote = c
+        i += 1
+    return False
+
+
+def names_outside(args: list, base: str, roots) -> bool:
+    """True when an argument names an existing file outside `roots`."""
+    for arg in args:
+        # The whole argument too: after `--`, git takes `--x/../f` as a path.
+        flag_value = arg.partition("=")[2] if arg.startswith("-") else ""
+        for value in filter(None, (arg, flag_value)):
+            path = real(os.path.join(base, os.path.expanduser(value)))
+            if os.path.exists(path) and (not under(path, roots) or path in READ_DENY):
+                return True
+    return False
+
+
+def bad_git_flag(sub: str, arg: str) -> bool:
+    if GIT_BAD_FLAGS.match(arg):
+        return True
+    if arg.startswith("-") and not arg.startswith("--"):
+        for c in arg[1:]:
+            if c in GIT_VALUE_SHORT.get(sub, ""):
+                break
+            if c in GIT_BAD_SHORT.get(sub, ""):
+                return True
+    return False
+
+
+def check_git(argv: list) -> str | None:
+    # Only a checkout's root: a subfolder the MR controls could pose as a repo
+    # of its own, with a config that runs commands.
+    if len(argv) < 4 or argv[1] != "-C" or os.path.dirname(real(argv[2])) != real(REVIEWS):
+        return "git only as `git -C <bot>/reviews/<checkout> <read-only subcommand>`"
+    sub, args = argv[3], argv[4:]
+    if sub not in GIT_SUBCOMMANDS:
+        return f"git {sub} is not read-only"
+    if any(bad_git_flag(sub, a) for a in args):
+        return "git flag not allowed"
+    # `git diff <a> <b>` reads any two files when one is outside the repo.
+    if sub == "diff" and names_outside(args, real(argv[2]), (REVIEWS, RUNS)):
+        return "git diff only on files inside the checkout"
+    return None
+
+
 def check_file_command(cmd: str, argv: list) -> str | None:
     name = argv[0]
     usage = (f"{name} only on absolute paths inside {REVIEWS} or {RUNS}, with simple "
-             "flags; quote patterns, no globs or $")
-    if "$" in cmd or unquoted_chars(cmd) & GLOB_CHARS:
+             "flags; quote patterns and globs (--include='*.py')")
+    if unquoted_chars(cmd) & GLOB_CHARS:
         return usage
     if any(a.startswith("=") for a in argv):  # zsh: =name expands to a path
         return usage
@@ -203,29 +282,29 @@ def check_bash(cmd: str) -> str | None:
     """Returns a denial reason, or None when the command is allowed."""
     if has_shell_operator(cmd):
         return "shell operators are not allowed"
+    if has_expansion(cmd):
+        return "`$` and backticks only inside single quotes; quote a leading ~ or ="
+    if unquoted_chars(cmd) & EXPAND_CHARS:
+        return "quote globs and braces, e.g. --include='*.py'"
     try:
         argv = shlex.split(cmd)
     except ValueError:
         return "unparseable command"
     if not argv:
         return "empty command"
-    if argv[0] == "sidorovich":
-        if len(argv) > 1 and argv[1] in SIDOROVICH_SUBCOMMANDS:
-            return None
-        return "unknown sidorovich subcommand"
     if argv[0] == "git":
-        if len(argv) < 4 or argv[1] != "-C" or not under(argv[2], (REVIEWS,)):
-            return "git only as `git -C <bot>/reviews/<checkout> <read-only subcommand>`"
-        if argv[3] not in GIT_SUBCOMMANDS:
-            return f"git {argv[3]} is not read-only"
-        if any(GIT_BAD_FLAGS.match(a) for a in argv[4:]):
-            return "git flag not allowed"
-        return None
+        return check_git(argv)
     if argv[0] in FILE_COMMANDS:
         return check_file_command(cmd, argv)
-    if argv[:3] in (["orca", "bot", "memory"], ["orca", "bot", "reply"]):
-        return None
-    return f"command `{argv[0]}` is not on the allowlist"
+    if argv[0] == "sidorovich":
+        if len(argv) < 2 or argv[1] not in SIDOROVICH_SUBCOMMANDS:
+            return "unknown sidorovich subcommand"
+    elif argv[:3] not in (["orca", "bot", "memory"], ["orca", "bot", "reply"]):
+        return f"command `{argv[0]}` is not on the allowlist"
+    # Both send text out, so their file arguments stay inside the readable trees.
+    if names_outside(argv[1:], BOT, READ_ROOTS):
+        return "file arguments must stay inside the bot's readable trees"
+    return None
 
 
 def main() -> None:

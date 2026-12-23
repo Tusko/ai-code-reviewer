@@ -52,7 +52,7 @@ there.
      `<checkout>`. In Bash, `grep`, `cat`, `head`, `tail`, `ls` and `wc`
      also work, with simple flags (`grep -rn -E 'a|b' <checkout>/src`),
      on absolute paths under `<checkout>` only; quote patterns, no globs,
-     no `$`. `find` is not available: use Glob.
+     `$` only inside single quotes. `find` is not available: use Glob.
    - The files to report on, each with its `added` line numbers (list them).
      Read anything for context, but report only on those lines. The plan's
      `skipped` files are out of scope.
