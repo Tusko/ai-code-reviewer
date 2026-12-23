@@ -269,7 +269,9 @@ def parse_marker(body: str) -> Ledger:
     )
 
 
-def render_note(value: Ledger) -> str:
+def render_note(value: Ledger, reviewing: bool = False) -> str:
+    """The state note. `reviewing` marks a review in progress: the Orca bot
+    posts the note before it starts, so the MR shows the bot is on it."""
     head = value.head or "—"
     if value.saturated:
         # The one status the reader must not have to guess at: the bot is not
@@ -278,6 +280,8 @@ def render_note(value: Ledger) -> str:
         status = "переріс памʼять — не рев'ю"
     elif value.muted:
         status = "заглушений"
+    elif reviewing:
+        status = "👀 переглядаю нові зміни…"
     else:
         status = "активний"
     return (
@@ -315,13 +319,13 @@ class LedgerStore:
             return cls(mr, None, Ledger())
         return cls(mr, note, parse_marker(getattr(note, "body", None) or ""))
 
-    def save(self) -> None:
+    def save(self, reviewing: bool = False) -> None:
         """Writes the current value. Failures propagate.
 
         A failed save means posted comments went unrecorded; continuing would
         post them again on the next push, so the run must stop instead.
         """
-        body = render_note(self.ledger)
+        body = render_note(self.ledger, reviewing)
         if self._note is None:
             self._note = gitlab_client.create_note(self.mr, body)
         else:
@@ -361,7 +365,8 @@ class LocalLedgerStore:
             raise LedgerUnavailable(f"could not read {path}: {exc}") from exc
         return cls(mr, path, parse_marker(body))
 
-    def save(self) -> None:
+    def save(self, reviewing: bool = False) -> None:
+        del reviewing  # nobody reads a dry run's note
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:

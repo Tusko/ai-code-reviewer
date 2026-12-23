@@ -507,3 +507,25 @@ def test_a_live_project_runs_live_while_the_rest_stay_dry(bot, monkeypatch, caps
     monkeypatch.setattr(commands, "cmd_cleanup", lambda p, i: (0, {"action": "cleaned", "dry": config.DRY_RUN}))
     assert cli.main(["cleanup", project, "7"]) == 0
     assert json.loads(capsys.readouterr().out)["dry"] is dry
+
+
+def test_live_plan_puts_the_state_note_up_before_the_review(bot, monkeypatch):
+    monkeypatch.setattr(config, "DRY_RUN", False)
+    notes = []
+
+    class Note:
+        def __init__(self, body):
+            self.body = body
+
+    def create(mr, body):
+        notes.append(Note(body))
+        return notes[-1]
+
+    monkeypatch.setattr(gitlab_client, "find_note_with", lambda mr, marker: None)
+    monkeypatch.setattr(gitlab_client, "create_note", create)
+    monkeypatch.setattr(gitlab_client, "update_note", lambda note, body: setattr(note, "body", body))
+    monkeypatch.setattr(gitlab_client, "post_note", lambda *a, **k: None)
+    code, result = commands.cmd_plan(3, 7)
+    assert result["action"] == "review"
+    state = [n.body for n in notes if "стан рев'ю" in n.body]
+    assert len(state) == 1 and "переглядаю" in state[0]

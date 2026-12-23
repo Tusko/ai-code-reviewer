@@ -184,11 +184,11 @@ def cmd_plan(project_id: int, mr_iid: int, force: bool = False) -> "tuple[int, d
             return _plan_release(project_id, mr_iid, prep, force)
         if prep.kind != "review":
             return _stop(prep.reason)
-        if force:
-            # post runs without force, so the /review reset has to be on
-            # GitLab before it does. A /sidorovich stop landing after this
-            # still wins.
-            prep.store.save()
+        # Before the review, not with its result: the state note shows up on
+        # the MR within seconds, marked as in progress, and post rewrites it.
+        # It also puts a /review reset on GitLab before post, which runs
+        # without force. A /sidorovich stop landing after this still wins.
+        prep.store.save(reviewing=True)
 
         mr, project = prep.mr, prep.project
         refs = getattr(mr, "diff_refs", None) or {}
