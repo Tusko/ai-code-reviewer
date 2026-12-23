@@ -64,6 +64,8 @@ def allowed(guard, cmd):
     "sidorovich post 93 1 RUN/findings.json",
     "git -C CO grep -n --context=2 -e '=> ~'",
     "git -C CO blame -e src/a.js",
+    "git -C CO blame -L/Sum/,+5 src/a.js",
+    'sidorovich outage 93 1 "open failed: path=/etc/hosts"',
     "git -C CO diff HEAD~1 -- src/a.js",
 ])
 def test_allows_reading_a_checkout(guard, cmd):
@@ -112,11 +114,14 @@ def test_allows_reading_a_checkout(guard, cmd):
     r'cat "CO/p\`"',
     "git -C CO diff src/a.js ~+/../../../secret.env",   # zsh: ~+ is $PWD
     "orca bot reply --text-file ~+/../secret.env",
+    'git -C CO diff src/a.js ""~+/../../../secret.env',  # still a word start
+    "orca bot reply --text-file ''~+/../secret.env",
     "git -C CO diff src/a.js =ls",            # zsh: the path of ls
     "git -C CO diff -- src/a.js --x/../../../../secret.env",
     "git -C CO blame --con=/etc/hosts src/a.js",        # git takes abbreviations
     "git -C CO blame -eS/etc/hosts src/a.js",
     "git -C CO ls-files -X /etc/hosts",
+    "git -C CO ls-files -mX /etc/hosts",
     "git -C CO ls-files --exclude-f=/etc/hosts",
 ])
 def test_refuses_anything_else(guard, cmd):

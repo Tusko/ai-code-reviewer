@@ -57,6 +57,8 @@ GIT_BAD_FLAGS = re.compile(
     r"--ignore-revs|--exclude-f|--pathspec-from)")
 # Short flags that do the same, also inside a cluster such as `-nOsh`.
 GIT_BAD_SHORT = {"grep": "Of", "blame": "S", "ls-files": "X"}
+# Short flags whose value is the rest of the cluster.
+GIT_VALUE_SHORT = {"grep": "eABCm", "blame": "CLM", "ls-files": "x"}
 
 # Read-only file commands, only on absolute paths inside a checkout. Flags are
 # allowlisted, not denylisted: `grep` here is ugrep, where -R and -S follow
@@ -180,8 +182,8 @@ def has_expansion(cmd: str) -> bool:
             i += 1
         elif c in "$`":
             return True
-        elif not quote and c in "~=" and (i == 0 or cmd[i - 1] in " \t"):
-            return True
+        elif not quote and c in "~=" and cmd[:i].rstrip("'\"")[-1:] in ("", " ", "\t"):
+            return True  # a word start, also after empty quotes: ""~+
         elif quote:
             if c == quote:
                 quote = ""
@@ -195,7 +197,8 @@ def names_outside(args: list, base: str, roots) -> bool:
     """True when an argument names an existing file outside `roots`."""
     for arg in args:
         # The whole argument too: after `--`, git takes `--x/../f` as a path.
-        for value in filter(None, (arg, arg.partition("=")[2])):
+        flag_value = arg.partition("=")[2] if arg.startswith("-") else ""
+        for value in filter(None, (arg, flag_value)):
             path = real(os.path.join(base, os.path.expanduser(value)))
             if os.path.exists(path) and (not under(path, roots) or path in READ_DENY):
                 return True
@@ -207,8 +210,7 @@ def bad_git_flag(sub: str, arg: str) -> bool:
         return True
     if arg.startswith("-") and not arg.startswith("--"):
         for c in arg[1:]:
-            # The rest of the cluster is this flag's value (blame's -e has none).
-            if c in "ABCMm" or (c == "e" and sub != "blame"):
+            if c in GIT_VALUE_SHORT.get(sub, ""):
                 break
             if c in GIT_BAD_SHORT.get(sub, ""):
                 return True
