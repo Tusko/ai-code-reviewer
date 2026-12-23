@@ -308,7 +308,8 @@ Orca starts every bot chat with `--dangerously-skip-permissions
   to subagent tool calls. It allows:
   - `Read`, `Glob` and `Grep` inside the bot folder, plus Orca's
     `agent-session-attachments/`, `chat-scratch/` and this bot's
-    `bot-linked-skills/` folder;
+    `bot-linked-skills/` folder, and the tool outputs Claude Code saves for
+    this bot's own sessions under `~/.claude/projects/`;
   - `Write` and `Edit` only under `<bot>/runs/`;
   - `Bash` only for these commands:
     - `sidorovich <known subcommand>`, `orca bot memory` and
@@ -325,7 +326,9 @@ Orca starts every bot chat with `--dangerously-skip-permissions
 
     In every command, shell operators (`; & | < >` and parentheses) and
     globs and braces must be quoted (`--include='*.py'`), `$` and backticks
-    are allowed only inside single quotes, and newlines are always refused;
+    are allowed only inside single quotes (escaping them isn't enough), a
+    word can't start with an unquoted `~` or `=`, and newlines are always
+    refused;
   - `Task`, `Agent`, `SubagentHandback`, `TodoWrite`, `Skill` and
     `ToolSearch`.
   Everything else is denied, including `SendMessage`, because that tool can

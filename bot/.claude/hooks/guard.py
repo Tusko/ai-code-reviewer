@@ -53,10 +53,10 @@ EXPAND_CHARS = set("*?[]{}")
 # Flags that write a file, run a program or read outside the checkout. Prefixes,
 # because git accepts abbreviated long options.
 GIT_BAD_FLAGS = re.compile(
-    r"^(-c|-O|--op|--out|--exec|--upload|--ext-|--textc|--no-ind|--conten|"
-    r"--ignore-revs|--exclude-from|--pathspec-from)")
+    r"^(-c|-O|--op|--out|--exec|--upload|--ext-|--textc|--no-ind|--con(?!text)|"
+    r"--ignore-revs|--exclude-f|--pathspec-from)")
 # Short flags that do the same, also inside a cluster such as `-nOsh`.
-GIT_BAD_SHORT = {"grep": "Of", "blame": "S"}
+GIT_BAD_SHORT = {"grep": "Of", "blame": "S", "ls-files": "X"}
 
 # Read-only file commands, only on absolute paths inside a checkout. Flags are
 # allowlisted, not denylisted: `grep` here is ugrep, where -R and -S follow
@@ -163,10 +163,12 @@ def unquoted_chars(cmd: str) -> set:
 
 
 def has_expansion(cmd: str) -> bool:
-    """True for a `$` the shell would act on: any outside single quotes.
+    """True for a `$` or backtick outside single quotes, or a bare leading ~ or =.
 
     This covers `$var` and `$'...'`; the latter would smuggle a banned flag past
-    the checks, which only see `$--output=`.
+    the checks, which only see `$--output=`. Escaped ones count too: in double
+    quotes shlex keeps the backslash of `\\$` and the shell drops it, so the
+    checks would see another path. zsh expands `~+` to $PWD and `=ls` to a path.
     """
     quote, i = "", 0
     while i < len(cmd):
@@ -174,9 +176,11 @@ def has_expansion(cmd: str) -> bool:
         if quote == "'":
             if c == "'":
                 quote = ""
-        elif c == "\\":
+        elif c == "\\" and cmd[i + 1:i + 2] not in ("$", "`"):
             i += 1
-        elif c == "$":
+        elif c in "$`":
+            return True
+        elif not quote and c in "~=" and (i == 0 or cmd[i - 1] in " \t"):
             return True
         elif quote:
             if c == quote:
@@ -190,12 +194,11 @@ def has_expansion(cmd: str) -> bool:
 def names_outside(args: list, base: str, roots) -> bool:
     """True when an argument names an existing file outside `roots`."""
     for arg in args:
-        value = arg.partition("=")[2] if arg.startswith("--") else arg
-        if not value:
-            continue
-        path = real(os.path.join(base, os.path.expanduser(value)))
-        if os.path.exists(path) and (not under(path, roots) or path in READ_DENY):
-            return True
+        # The whole argument too: after `--`, git takes `--x/../f` as a path.
+        for value in filter(None, (arg, arg.partition("=")[2])):
+            path = real(os.path.join(base, os.path.expanduser(value)))
+            if os.path.exists(path) and (not under(path, roots) or path in READ_DENY):
+                return True
     return False
 
 
@@ -204,7 +207,8 @@ def bad_git_flag(sub: str, arg: str) -> bool:
         return True
     if arg.startswith("-") and not arg.startswith("--"):
         for c in arg[1:]:
-            if c in "eABCMm":  # the rest of the cluster is this flag's value
+            # The rest of the cluster is this flag's value (blame's -e has none).
+            if c in "ABCMm" or (c == "e" and sub != "blame"):
                 break
             if c in GIT_BAD_SHORT.get(sub, ""):
                 return True
@@ -277,7 +281,7 @@ def check_bash(cmd: str) -> str | None:
     if has_shell_operator(cmd):
         return "shell operators are not allowed"
     if has_expansion(cmd):
-        return "`$` only inside single quotes"
+        return "`$` and backticks only inside single quotes; quote a leading ~ or ="
     if unquoted_chars(cmd) & EXPAND_CHARS:
         return "quote globs and braces, e.g. --include='*.py'"
     try:

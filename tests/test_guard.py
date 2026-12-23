@@ -21,9 +21,16 @@ def guard(tmp_path, monkeypatch):
     secret.write_text("GITLAB_TOKEN=x\n")
     (co / "planted.txt").symlink_to(secret)        # an MR can add this
     (co / "planted_dir").symlink_to(tmp_path)
+    (co / "p$").symlink_to(secret)
+    (co / "p`").symlink_to(secret)
+    (co / "--x").mkdir()
+    bot = os.path.realpath(tmp_path / "bot")
+    monkeypatch.setattr(mod, "BOT", bot)
+    monkeypatch.setattr(mod, "READ_ROOTS", (bot + "/",) + mod.READ_ROOTS)
     monkeypatch.setattr(mod, "REVIEWS", os.path.realpath(reviews) + "/")
     runs = tmp_path / "bot" / "runs" / "93-1-abc1234-x"
     runs.mkdir(parents=True)
+    (runs / "findings.json").write_text("{}")
     monkeypatch.setattr(mod, "RUNS", os.path.realpath(runs.parent) + "/")
     mod.run = os.path.realpath(runs)
     mod.co = os.path.realpath(co)
@@ -55,6 +62,9 @@ def allowed(guard, cmd):
     r"grep -rn -E '\$queryRaw|end$' CO/src --include='*.ts'",   # `$` in single quotes
     "cat 'CO/app/(app)/page.tsx'",
     "sidorovich post 93 1 RUN/findings.json",
+    "git -C CO grep -n --context=2 -e '=> ~'",
+    "git -C CO blame -e src/a.js",
+    "git -C CO diff HEAD~1 -- src/a.js",
 ])
 def test_allows_reading_a_checkout(guard, cmd):
     assert allowed(guard, cmd)
@@ -98,6 +108,16 @@ def test_allows_reading_a_checkout(guard, cmd):
     "orca bot reply --file /etc/hosts",
     "grep -rn x CO --include=*.py",
     'cat "$HOME/.ssh/id_rsa"',
+    r'cat "CO/p\$"',                          # shlex keeps the \, the shell drops it
+    r'cat "CO/p\`"',
+    "git -C CO diff src/a.js ~+/../../../secret.env",   # zsh: ~+ is $PWD
+    "orca bot reply --text-file ~+/../secret.env",
+    "git -C CO diff src/a.js =ls",            # zsh: the path of ls
+    "git -C CO diff -- src/a.js --x/../../../../secret.env",
+    "git -C CO blame --con=/etc/hosts src/a.js",        # git takes abbreviations
+    "git -C CO blame -eS/etc/hosts src/a.js",
+    "git -C CO ls-files -X /etc/hosts",
+    "git -C CO ls-files --exclude-f=/etc/hosts",
 ])
 def test_refuses_anything_else(guard, cmd):
     assert not allowed(guard, cmd)
