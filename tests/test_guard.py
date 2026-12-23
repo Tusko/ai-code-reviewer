@@ -49,6 +49,12 @@ def allowed(guard, cmd):
     "wc -l CO/src/a.js",
     "git -C CO grep -n 'x|y' HEAD --",
     "sidorovich plan 93 1",
+    "git -C CO diff abc123..def456",
+    "git -C CO log --oneline -5 HEAD~2",
+    "git -C CO grep -n --extended-regexp -e 'a|b'",
+    r"grep -rn -E '\$queryRaw|end$' CO/src --include='*.ts'",   # `$` in single quotes
+    "cat 'CO/app/(app)/page.tsx'",
+    "sidorovich post 93 1 RUN/findings.json",
 ])
 def test_allows_reading_a_checkout(guard, cmd):
     assert allowed(guard, cmd)
@@ -79,6 +85,19 @@ def test_allows_reading_a_checkout(guard, cmd):
     "grep 'x' CO | sh",
     "find CO -name x",
     "/bin/cat CO/src/a.js",
+    "git -C CO grep -Osh x",                  # -O runs a program
+    "git -C CO grep -nOsh x",
+    "git -C CO grep --open-files-in-pager=sh x",
+    "git -C CO diff /dev/null /etc/hosts",    # reads files outside the repo
+    "git -C CO diff --no-index a b",
+    "git -C CO blame --contents=/etc/hosts a.py",
+    "git -C CO log $'--output=/tmp/x'",       # the shell unwraps the flag
+    "git -C CO log {--output=/tmp/x,HEAD}",
+    "git -C CO/sub status",                   # a planted repo in a subfolder
+    "sidorovich roast 1 2 /etc/hosts",        # would post the file
+    "orca bot reply --file /etc/hosts",
+    "grep -rn x CO --include=*.py",
+    'cat "$HOME/.ssh/id_rsa"',
 ])
 def test_refuses_anything_else(guard, cmd):
     assert not allowed(guard, cmd)
